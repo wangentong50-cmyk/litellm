@@ -371,7 +371,7 @@ async def test_apply_guardrail_injects_retrieve_tool_when_hashes_present(
 
 
 @pytest.mark.asyncio
-async def test_apply_guardrail_no_tool_injected_when_no_hashes(
+async def test_apply_guardrail_injects_retrieve_tool_even_when_no_hashes(
     guardrail: HeadroomGuardrail,
 ):
     inputs = GenericGuardrailAPIInputs(
@@ -392,8 +392,11 @@ async def test_apply_guardrail_no_tool_injected_when_no_hashes(
             input_type="request",
         )
 
+    # The tool rides along even without hashes so the tool list (and with it
+    # the provider prompt cache, which covers tools first) does not change
+    # between a hash-less turn and a compressing one.
     tools = result.get("tools")
-    assert not has_headroom_retrieve_tool(tools or [])
+    assert has_headroom_retrieve_tool(tools or [])
 
 
 @pytest.mark.asyncio
@@ -939,16 +942,18 @@ async def _apply(
 
 
 @pytest.mark.asyncio
-async def test_hash_shaped_text_in_history_never_injects_retrieve_tool(guardrail: HeadroomGuardrail):
+async def test_hash_shaped_text_in_history_never_registers_issued_hashes(guardrail: HeadroomGuardrail):
     """Regression for LIT-7086: a git SHA in a tool result and a hash= string the
-    caller typed both look like markers, but the service stored nothing, so the
-    tool must not appear and no hash may be registered as issued. Covers a
+    caller typed both look like markers, but the service stored nothing, so no
+    hash may be registered as issued. The retrieve tool itself is always
+    present while CCR is enabled (for prompt-cache stability); retrieval is
+    gated on the issued-hash context, which must stay absent here. Covers a
     service that omits ccr_hashes, returns it empty, or returns a non-list."""
     for ccr_hashes in (None, [], "b573993006976af767214fac"):
         request_data: Final[dict[str, object]] = {}
         result = await _apply(guardrail, HASH_SHAPED_HISTORY, ccr_hashes=ccr_hashes, request_data=request_data)
 
-        assert not has_headroom_retrieve_tool(result.get("tools") or [])
+        assert has_headroom_retrieve_tool(result.get("tools") or [])
         assert HEADROOM_REQUEST_CONTEXT_KEY not in request_data
 
 
@@ -1662,7 +1667,9 @@ async def test_apply_guardrail_fail_open_does_not_register_hashes_from_original_
         )
 
     assert result["structured_messages"] == messages_with_fake_hash
-    assert not has_headroom_retrieve_tool(result.get("tools") or [])
+    # The always-on retrieve tool is present, but the planted hash is not
+    # registered as issued, so a call naming it is rejected.
+    assert has_headroom_retrieve_tool(result.get("tools") or [])
     assert HEADROOM_REQUEST_CONTEXT_KEY not in request_data
 
 
@@ -2185,10 +2192,11 @@ async def test_apply_guardrail_forwards_original_when_rows_dropped_and_fail_open
             input_type="request",
         )
 
-    # Same object back, so translation handlers that detect a rewrite by
-    # identity leave the request alone instead of round-tripping it.
-    assert result is inputs
+    # Same structured_messages object back, so translation handlers that
+    # detect a message rewrite by identity leave the messages alone instead
+    # of round-tripping them; only the always-on retrieve tool is added.
     assert result["structured_messages"] is original
+    assert has_headroom_retrieve_tool(result.get("tools") or [])
 
 
 @pytest.mark.asyncio
@@ -3000,9 +3008,11 @@ def test_raw_retrieve_call_ids_covers_both_shapes_and_ignores_others():
 
 
 @pytest.mark.asyncio
-async def test_nothing_compressible_returns_inputs_untouched(guardrail: HeadroomGuardrail):
-    """A single-turn request is all protected, so there is nothing to send and
-    the caller's own inputs object comes back."""
+async def test_nothing_compressible_still_carries_retrieve_tool(guardrail: HeadroomGuardrail):
+    """A single-turn request is all protected, so there is nothing to send;
+    the messages come back as the caller's own object, but the retrieve tool
+    is already present so a later compressing turn does not change the tool
+    list and invalidate the provider prompt cache."""
     inputs = GenericGuardrailAPIInputs(
         texts=["A" * 5000],
         structured_messages=[
@@ -3019,14 +3029,17 @@ async def test_nothing_compressible_returns_inputs_untouched(guardrail: Headroom
         )
 
     mock_post.assert_not_called()
-    assert result is inputs
+    assert result["structured_messages"] is inputs["structured_messages"]
+    assert has_headroom_retrieve_tool(result.get("tools") or [])
 
 
 @pytest.mark.asyncio
-async def test_fail_open_returns_the_caller_inputs_object():
-    """Translation handlers detect a rewrite by object identity, so a request
-    that was not compressed must come back as the same object or it is
-    round-tripped through the write-back for nothing."""
+async def test_fail_open_preserves_messages_and_carries_retrieve_tool():
+    """Translation handlers detect a message rewrite by object identity, so a
+    request that was not compressed must keep the caller's structured_messages
+    object or it is round-tripped through the write-back for nothing. The
+    retrieve tool is still added so the tool list stays stable across a
+    compression outage."""
     guardrail = _make_guardrail(unreachable_fallback="fail_open")
     original = json.loads(json.dumps(AGENTIC_MESSAGES))
     inputs = GenericGuardrailAPIInputs(texts=["x"], structured_messages=original)
@@ -3039,8 +3052,8 @@ async def test_fail_open_returns_the_caller_inputs_object():
     ):
         result = await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type="request")
 
-    assert result is inputs
     assert result["structured_messages"] is original
+    assert has_headroom_retrieve_tool(result.get("tools") or [])
 
 
 # ---------------------------------------------------------------------------
