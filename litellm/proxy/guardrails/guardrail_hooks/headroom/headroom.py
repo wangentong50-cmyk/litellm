@@ -796,6 +796,36 @@ class HeadroomGuardrail(CustomGuardrail):
 
         return str(body)
 
+    def _with_retrieve_tool(self, inputs: GenericGuardrailAPIInputs) -> GenericGuardrailAPIInputs:
+        """Return inputs carrying the ``headroom_retrieve`` tool, when CCR is on.
+
+        The tool is included on every request the guardrail processes, not
+        only on turns whose compression returned CCR hashes: providers cache
+        the tool list ahead of the system prompt and messages, so a tool that
+        appears on the first compressing turn and disappears on a later
+        hash-less turn invalidates the whole cached prefix both times.
+        Including it unconditionally keeps the tool list stable across turns
+        at the cost of the tool definition's tokens. Retrieval stays gated
+        on hashes issued by the current request's compression, so a call
+        made on a hash-less turn is rejected by the agentic loop exactly as
+        a call naming a foreign hash is today.
+
+        ``structured_messages`` keeps its identity, so translation handlers
+        that detect a message rewrite by identity do not round-trip an
+        otherwise unchanged request; only the tools are written back.
+        """
+        if not self.ccr_retrieval:
+            return inputs
+        existing_tools: Final = inputs.get("tools")
+        if isinstance(existing_tools, list) and has_headroom_retrieve_tool(existing_tools):
+            return inputs
+        merged_tools: list[object] = (
+            list(existing_tools) + [_build_headroom_retrieve_tool()]
+            if isinstance(existing_tools, list)
+            else [_build_headroom_retrieve_tool()]
+        )
+        return {**inputs, "tools": merged_tools}  # pyright: ignore[reportReturnType]
+
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -839,7 +869,7 @@ class HeadroomGuardrail(CustomGuardrail):
         protected_indices: Final = _protected_indices(messages, raw_retrieve_call_ids)
         compressible: Final = [m for i, m in enumerate(messages) if i not in protected_indices]
         if not compressible:
-            return inputs
+            return self._with_retrieve_tool(inputs)
 
         model: Final = self.headroom_model or request_data.get("model")
         start_time: Final = time.time()
@@ -866,11 +896,12 @@ class HeadroomGuardrail(CustomGuardrail):
                 duration=end_time - start_time,
             )
             add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
-            # Hand back the caller's own inputs object. Translation handlers
-            # detect "the guardrail rewrote the messages" by identity, so
-            # returning a rebuilt copy sends an unchanged request through the
-            # write-back and restructures it for nothing.
-            return inputs
+            # The structured_messages object is handed back unchanged, so
+            # translation handlers that detect a message rewrite by identity
+            # do not send an uncompressed request through the write-back and
+            # restructure it for nothing; only the retrieve tool is added,
+            # keeping the tool list stable across a compression outage.
+            return self._with_retrieve_tool(inputs)
 
         compressed: Final = _restore_protected_messages(
             messages=messages,
@@ -890,23 +921,12 @@ class HeadroomGuardrail(CustomGuardrail):
         add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
 
         hashes: Final[frozenset[str]] = result.ccr_hashes if self.ccr_retrieval else frozenset()
-        if not hashes:
-            return {**inputs, "structured_messages": compressed}  # pyright: ignore[reportReturnType]
+        if hashes:
+            request_data[HEADROOM_REQUEST_CONTEXT_KEY] = HeadroomRequestContext(
+                frozenset(hashes), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS
+            )
 
-        request_data[HEADROOM_REQUEST_CONTEXT_KEY] = HeadroomRequestContext(
-            frozenset(hashes), affinity, time.monotonic() + _HASH_CACHE_TTL_SECONDS
-        )
-
-        existing_tools: Final = inputs.get("tools")
-        retrieve_tool: Final = _build_headroom_retrieve_tool()
-        if isinstance(existing_tools, list) and not has_headroom_retrieve_tool(existing_tools):
-            merged_tools: list[object] = list(existing_tools) + [retrieve_tool]
-        elif existing_tools is None:
-            merged_tools = [retrieve_tool]
-        else:
-            merged_tools = list(existing_tools) if isinstance(existing_tools, list) else [retrieve_tool]
-
-        return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
+        return {**self._with_retrieve_tool(inputs), "structured_messages": compressed}  # pyright: ignore[reportReturnType]
 
     async def async_pre_call_deployment_hook(
         self,
