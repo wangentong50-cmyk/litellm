@@ -25,7 +25,7 @@ from litellm.litellm_core_utils import thread_pool_executor as thread_pool_execu
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses import streaming_iterator as responses_streaming_iterator_module
-from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
     ResponseCompletedEvent,
     ResponseCreatedEvent,
@@ -1260,3 +1260,91 @@ async def test_a_provider_failure_while_draining_leaves_the_relayed_text_billabl
     assert recorder.failure_payloads == ()
     assert incomplete_event is not None, "nothing else bills the text relayed before the provider failed"
     assert incomplete_event.response.output[0].content[0].text == "Once upon a time"
+
+
+def _events_after_a_terminal_event() -> tuple[Mapping[str, object], ...]:
+    incomplete: Final[Mapping[str, object]] = {
+        "type": "response.incomplete",
+        "sequence_number": 2,
+        "response": {
+            **_CREATED_RESPONSE_WITH_PRIORITY_TIER,
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "usage": {"input_tokens": 17, "output_tokens": 16, "total_tokens": 33},
+        },
+    }
+    contradicting_completed: Final[Mapping[str, object]] = {
+        "type": "response.completed",
+        "sequence_number": 3,
+        "response": {
+            **_CREATED_RESPONSE_WITH_PRIORITY_TIER,
+            "id": "resp_other",
+            "status": "completed",
+            "usage": {"input_tokens": 17, "output_tokens": 15, "total_tokens": 32},
+        },
+    }
+    trailing_error: Final[Mapping[str, object]] = {
+        "error": {"type": "invalid_request_error", "message": "rejected"},
+    }
+    return (
+        _CREATED_WITH_PRIORITY_TIER,
+        _text_delta("On the", 1),
+        incomplete,
+        contradicting_completed,
+        trailing_error,
+    )
+
+
+class _UpstreamThatSendsEventsAfterItsTerminalEvent:
+    headers: dict[str, str] = {}
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        for event in _events_after_a_terminal_event():
+            yield f"data: {json.dumps(event)}\n\n".encode()
+
+    async def aclose(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_the_stream_ends_at_the_first_terminal_event() -> None:
+    iterator: Final = _live_iterator(
+        _openai_responses_logging_obj(), upstream=_UpstreamThatSendsEventsAfterItsTerminalEvent()
+    )
+
+    chunks: Final = _ChunkRecorder()
+    await chunks.drain(iterator)
+
+    assert [chunk.type for chunk in chunks.chunks] == [
+        "response.created",
+        "response.output_text.delta",
+        "response.incomplete",
+    ]
+
+
+class _SyncUpstreamThatSendsEventsAfterItsTerminalEvent:
+    headers: dict[str, str] = {}
+
+    def iter_bytes(self):
+        for event in _events_after_a_terminal_event():
+            yield f"data: {json.dumps(event)}\n\n".encode()
+
+    def close(self) -> None:
+        pass
+
+
+def test_the_sync_stream_ends_at_the_first_terminal_event() -> None:
+    iterator: Final = SyncResponsesAPIStreamingIterator(
+        response=cast(httpx.Response, _SyncUpstreamThatSendsEventsAfterItsTerminalEvent()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_responses_logging_obj(),
+        custom_llm_provider="openai",
+        request_data={"model": "gpt-5.4-nano", "input": "hi", "stream": True},
+    )
+
+    assert [chunk.type for chunk in iterator] == [
+        "response.created",
+        "response.output_text.delta",
+        "response.incomplete",
+    ]
