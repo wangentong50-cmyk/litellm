@@ -1492,6 +1492,13 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
 
     async def _next_event(self) -> ResponsesAPIStreamingResponse:
         try:
+            if self.completed_response is not None:
+                # The first terminal event (response.completed / response.incomplete /
+                # response.failed) ends the stream. Anything an upstream sends after
+                # it -- a second, contradicting terminal event, a trailing error
+                # object -- must not reach the client or the failure hooks.
+                self.finished = True
+                raise StopAsyncIteration
             self._check_max_streaming_duration()
             while True:
                 # Get the next chunk from the stream
@@ -1579,6 +1586,11 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
 
     def __next__(self):
         try:
+            if self.completed_response is not None:
+                # See ResponsesAPIStreamingIterator._next_event: the first
+                # terminal event ends the stream, later upstream events drop.
+                self.finished = True
+                raise StopIteration
             self._check_max_streaming_duration()
             while True:
                 # Get the next chunk from the stream
